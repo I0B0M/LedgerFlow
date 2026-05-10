@@ -1,0 +1,269 @@
+version: "3.9"
+
+x-common-env: &common-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ledgerflow
+  POSTGRES_USER: ledger
+  POSTGRES_PASSWORD: ledgerpass
+  REDIS_URL: redis://redis:6379/0
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  JWT_SECRET: super-secret-jwt-key-change-in-production
+  JWT_ALGORITHM: HS256
+  JWT_EXPIRE_MINUTES: "1440"
+  MAILGUN_API_KEY: ${MAILGUN_API_KEY:-dummy-key}
+  MAILGUN_DOMAIN: ${MAILGUN_DOMAIN:-sandbox.mailgun.org}
+  ALERT_EMAIL: ${ALERT_EMAIL:-alerts@ledgerflow.local}
+  RECON_ALERT_THRESHOLD: "0.005"
+  LOG_LEVEL: INFO
+
+networks:
+  ledgerflow-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  grafana-data:
+  prometheus-data:
+  airflow-logs:
+  settlement-files:
+
+services:
+
+  # ── PostgreSQL 16 ─────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ledgerflow-postgres
+    environment:
+      POSTGRES_DB: ledgerflow
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledgerpass
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5433:5432"
+    networks:
+      - ledgerflow-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledgerflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ── Redis 7 ───────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ledgerflow-redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6380:6379"
+    networks:
+      - ledgerflow-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Zookeeper ─────────────────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: ledgerflow-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - ledgerflow-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 2181 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ── Kafka 3.6 ─────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: ledgerflow-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_COMPRESSION_TYPE: lz4
+      KAFKA_LOG_RETENTION_HOURS: 168
+    ports:
+      - "9093:9093"
+    networks:
+      - ledgerflow-net
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ── Kafka Topic Initializer ────────────────────────────────────────────────
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: ledgerflow-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - ledgerflow-net
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic transactions.raw --partitions 6 --replication-factor 1
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic transactions.settled --partitions 6 --replication-factor 1
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic reconciliation.alerts --partitions 3 --replication-factor 1
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic chargeback.events --partitions 3 --replication-factor 1
+      echo 'Kafka topics created.'
+      "
+    restart: on-failure
+
+  # ── FastAPI Application ────────────────────────────────────────────────────
+  ledgerflow-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: ledgerflow-api
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    networks:
+      - ledgerflow-net
+    volumes:
+      - settlement-files:/app/settlement_files
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── Kafka Worker (consumer) ───────────────────────────────────────────────
+  ledgerflow-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: ledgerflow-worker
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - ledgerflow-net
+    restart: unless-stopped
+
+  # ── Apache Airflow 2.8 ────────────────────────────────────────────────────
+  airflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    container_name: ledgerflow-airflow
+    environment:
+      <<: *common-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://ledger:ledgerpass@postgres:5432/ledgerflow
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: airflow-secret-key-change-in-prod
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://ledger:ledgerpass@postgres:5432/ledgerflow
+      AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: "30"
+      _AIRFLOW_DB_UPGRADE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      _AIRFLOW_WWW_USER_FIRSTNAME: LedgerFlow
+      _AIRFLOW_WWW_USER_LASTNAME: Admin
+      _AIRFLOW_WWW_USER_EMAIL: admin@ledgerflow.local
+      _AIRFLOW_WWW_USER_ROLE: Admin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    networks:
+      - ledgerflow-net
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow-logs:/opt/airflow/logs
+      - settlement-files:/opt/airflow/settlement_files
+
+  # ── Prometheus ────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.48.1
+    container_name: ledgerflow-prometheus
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    networks:
+      - ledgerflow-net
+
+  # ── Grafana ───────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: ledgerflow-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"
+    networks:
+      - ledgerflow-net
+    depends_on:
+      - prometheus
+
+  # ── Init Container (data gen + smoke test) ────────────────────────────────
+  ledgerflow-init:
+    build:
+      context: .
+      dockerfile: Dockerfile.init
+    container_name: ledgerflow-init
+    environment:
+      <<: *common-env
+      LOCUST_USERS: "50"
+      LOCUST_SPAWN_RATE: "10"
+      LOCUST_RUN_TIME: "30s"
+      API_BASE_URL: http://ledgerflow-api:8000
+    depends_on:
+      ledgerflow-api:
+        condition: service_healthy
+    networks:
+      - ledgerflow-net
+    volumes:
+      - settlement-files:/app/settlement_files
+    restart: "no"

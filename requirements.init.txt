@@ -1,0 +1,6 @@
+pandas==2.1.4
+pyarrow==14.0.1
+numpy==1.26.4
+psycopg2-binary==2.9.9
+requests==2.31.0
+locust==2.23.1

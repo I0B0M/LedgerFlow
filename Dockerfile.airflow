@@ -1,0 +1,18 @@
+FROM apache/airflow:2.8.4-python3.11
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+USER airflow
+
+COPY requirements.airflow.txt /requirements.airflow.txt
+RUN pip install --no-cache-dir -r /requirements.airflow.txt
+
+COPY infra/entrypoint.airflow.sh /entrypoint.airflow.sh
+
+USER root
+RUN chmod +x /entrypoint.airflow.sh
+USER airflow
+
+ENTRYPOINT ["/entrypoint.airflow.sh"]
